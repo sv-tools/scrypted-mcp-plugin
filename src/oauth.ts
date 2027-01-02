@@ -52,6 +52,11 @@ const MAX_DCR_REDIRECT_URI_LEN = 2048;
 const MAX_DCR_CLIENT_NAME_LEN = 128;
 const MAX_DCR_SCOPE_LEN = 256;
 
+// Sliding-window rate limit on unauthenticated POST /public/register to prevent DCR floods
+// from churning storage or evicting active clients.
+export const DCR_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+export const DCR_RATE_LIMIT_MAX = 20;
+
 // Storage keys. Kept under a namespace so they don't collide with whatever else the plugin
 // might persist later.
 const STORAGE_KEY_SIGNING_JWK = 'oauth.signing_jwk';
@@ -235,6 +240,10 @@ function intersectScopes(requested: string): string[] {
 // natural victim. Records missing `last_used_at` (registered before the field existed) fall
 // back to `client_id_issued_at` for ordering.
 class ClientStore {
+    // Lazy in-memory LRU index (client_id -> lru timestamp in unix sec). Hydrated once from
+    // storage so subsequent /register calls don't scan every key in plugin storage.
+    private index?: Map<string, number>;
+
     constructor(
         private storage: StorageLike,
         private getMaxClients: () => number,
@@ -250,32 +259,41 @@ class ClientStore {
             // Persisted record went bad — drop it. The client will re-register on its next
             // attempt because we're a public-client DCR auto-accept AS.
             this.storage.removeItem(STORAGE_KEY_CLIENT_PREFIX + clientId);
+            this.index?.delete(clientId);
             return undefined;
         }
     }
 
-    set(client: RegisteredClient): void {
+    // Returns any client_ids evicted to stay under the configured cap so the caller can
+    // purge their refresh tokens immediately.
+    set(client: RegisteredClient): string[] {
         // New registration path only — touch() is the update path. Enforce the LRU cap
         // before writing so storage never holds more than `max` entries simultaneously.
         const max = Math.max(1, this.getMaxClients());
-        const existing = this.list();
-        if (existing.length >= max) {
+        const index = this.ensureIndex();
+        const evicted: string[] = [];
+        if (index.size >= max) {
             // Evict the oldest entries until we have room for one more. Usually drops a
             // single record; the loop covers the case where the cap was lowered via
             // Settings while the store was already over budget.
-            const sorted = existing.sort((a, b) => this.lruKey(a) - this.lruKey(b));
-            const toEvict = sorted.slice(0, existing.length - max + 1);
-            for (const victim of toEvict) {
-                this.storage.removeItem(STORAGE_KEY_CLIENT_PREFIX + victim.client_id);
+            const entries = [...index.entries()].sort((a, b) => a[1] - b[1]);
+            const count = index.size - max + 1;
+            for (let i = 0; i < count; i++) {
+                const [victimId, lruStamp] = entries[i];
+                this.storage.removeItem(STORAGE_KEY_CLIENT_PREFIX + victimId);
+                index.delete(victimId);
+                evicted.push(victimId);
                 this.console.log(
                     '[oauth] DCR LRU evict client_id=%s (last_used_at=%d, cap=%d)',
-                    victim.client_id,
-                    this.lruKey(victim),
+                    victimId,
+                    lruStamp,
                     max,
                 );
             }
         }
         this.storage.setItem(STORAGE_KEY_CLIENT_PREFIX + client.client_id, JSON.stringify(client));
+        index.set(client.client_id, this.lruKey(client));
+        return evicted;
     }
 
     // Update last_used_at on a client without disturbing any other field. Called from
@@ -285,15 +303,24 @@ class ClientStore {
     touch(clientId: string): void {
         const existing = this.get(clientId);
         if (!existing) return;
-        existing.last_used_at = Math.floor(Date.now() / 1000);
+        const now = Math.floor(Date.now() / 1000);
+        existing.last_used_at = now;
         this.storage.setItem(STORAGE_KEY_CLIENT_PREFIX + clientId, JSON.stringify(existing));
+        if (this.index) {
+            this.index.delete(clientId);
+            this.index.set(clientId, now);
+        }
     }
 
-    // Iterate every persisted client. Storage iteration via length+key(i) — see StorageLike
-    // for the rationale. Skips entries that fail to parse (corrupt records get cleaned up
-    // by get() the next time someone references them).
-    private list(): RegisteredClient[] {
-        const out: RegisteredClient[] = [];
+    clear(): void {
+        this.index = new Map();
+    }
+
+    // Hydrate the in-memory index once from persisted storage. Skips entries that fail to
+    // parse (corrupt records get cleaned up by get() the next time someone references them).
+    private ensureIndex(): Map<string, number> {
+        if (this.index) return this.index;
+        const index = new Map<string, number>();
         try {
             for (let i = 0; i < this.storage.length; i++) {
                 const key = this.storage.key(i);
@@ -301,15 +328,17 @@ class ClientStore {
                 const raw = this.storage.getItem(key);
                 if (!raw) continue;
                 try {
-                    out.push(JSON.parse(raw) as RegisteredClient);
+                    const client = JSON.parse(raw) as RegisteredClient;
+                    index.set(client.client_id, this.lruKey(client));
                 } catch {
                     // skip — get() will clean up next time
                 }
             }
         } catch (e) {
-            this.console.error('[oauth] ClientStore.list iteration failed:', e);
+            this.console.error('[oauth] ClientStore.ensureIndex iteration failed:', e);
         }
-        return out;
+        this.index = index;
+        return index;
     }
 
     private lruKey(c: RegisteredClient): number {
@@ -318,23 +347,30 @@ class ClientStore {
 }
 
 class AuthCodeStore {
-    private codes = new Map<string, PendingAuthCode>();
+    private codes = new Map<string, { state: PendingAuthCode; timer: ReturnType<typeof setTimeout> }>();
 
     issue(state: PendingAuthCode): string {
         const code = base64urlNoPad(randomBytes(32));
-        this.codes.set(code, state);
         // Schedule expiry. We keep this in-memory only — codes are short-lived (60s) and a
         // plugin reload that drops them just forces the client to re-run the dance.
-        setTimeout(() => this.codes.delete(code), AUTH_CODE_TTL_MS).unref();
+        const timer = setTimeout(() => this.codes.delete(code), AUTH_CODE_TTL_MS);
+        timer.unref();
+        this.codes.set(code, { state, timer });
         return code;
     }
 
     consume(code: string): PendingAuthCode | undefined {
         const entry = this.codes.get(code);
         if (!entry) return undefined;
+        clearTimeout(entry.timer);
         this.codes.delete(code);
-        if (entry.expiresAt < Date.now()) return undefined;
-        return entry;
+        if (entry.state.expiresAt < Date.now()) return undefined;
+        return entry.state;
+    }
+
+    clear(): void {
+        for (const entry of this.codes.values()) clearTimeout(entry.timer);
+        this.codes.clear();
     }
 }
 
@@ -411,6 +447,32 @@ class RefreshTokenStore {
         for (const key of toDelete) this.storage.removeItem(key);
         return toDelete.length;
     }
+
+    // Purge every refresh token belonging to evicted DCR clients so orphaned tokens don't
+    // linger in plugin storage for the full refresh TTL.
+    revokeForClients(clientIds: ReadonlySet<string>): number {
+        if (clientIds.size === 0) return 0;
+        const toDelete: string[] = [];
+        try {
+            for (let i = 0; i < this.storage.length; i++) {
+                const key = this.storage.key(i);
+                if (!key || !key.startsWith(STORAGE_KEY_REFRESH_TOKEN_PREFIX)) continue;
+                const raw = this.storage.getItem(key);
+                if (!raw) continue;
+                try {
+                    const record = JSON.parse(raw) as RefreshTokenRecord;
+                    if (clientIds.has(record.client_id)) toDelete.push(key);
+                } catch {
+                    // Corrupt records are collected by sweepExpired().
+                }
+            }
+        } catch (e) {
+            this.console.error('[oauth] RefreshTokenStore.revokeForClients iteration failed:', e);
+            return 0;
+        }
+        for (const key of toDelete) this.storage.removeItem(key);
+        return toDelete.length;
+    }
 }
 
 // --- Signing key -----------------------------------------------------------
@@ -469,6 +531,8 @@ export class OAuthService {
     private console: ConsoleLike;
     private getAccessTokenTtlSec: () => number;
     private getRefreshTokenTtlSec: () => number;
+    private sweepTimer?: ReturnType<typeof setInterval>;
+    private dcrTimestamps: number[] = [];
 
     constructor(opts: OAuthServiceOptions) {
         this.console = opts.console;
@@ -482,10 +546,20 @@ export class OAuthService {
         // Fire-and-forget the periodic RT cleanup. unref() so the timer doesn't keep the
         // event loop alive on its own (in-process plugin runs forever anyway, but unref is
         // the polite default).
-        setInterval(() => {
+        this.sweepTimer = setInterval(() => {
             const dropped = this.refreshTokens.sweepExpired();
             if (dropped > 0) this.console.log('[oauth] swept %d expired refresh token(s)', dropped);
-        }, REFRESH_TOKEN_SWEEP_INTERVAL_MS).unref();
+        }, REFRESH_TOKEN_SWEEP_INTERVAL_MS);
+        this.sweepTimer.unref();
+    }
+
+    // Stop background timers owned by this service (idempotent).
+    destroy(): void {
+        if (this.sweepTimer) {
+            clearInterval(this.sweepTimer);
+            this.sweepTimer = undefined;
+        }
+        this.codes.clear();
     }
 
     // Counts persisted OAuth records by prefix. Used by the Settings UI to show a
@@ -534,6 +608,7 @@ export class OAuthService {
             throw e;
         }
         for (const k of keysToRemove) this.storage.removeItem(k);
+        this.clients.clear();
         counts.apiTokens = this.apiTokens.revokeAll();
         // Rotate the signing key. Removing the persisted JWK and re-running
         // loadOrCreateSigningKey forces generation of a fresh EC P-256 pair, which means
@@ -544,8 +619,9 @@ export class OAuthService {
         this.storage.removeItem(STORAGE_KEY_SIGNING_JWK);
         this.signing = loadOrCreateSigningKey(this.storage, this.console);
         await this.signing;
-        // In-memory auth codes are short-lived (60s) but a thorough revoke includes them.
-        this.codes = new AuthCodeStore();
+        // In-memory auth codes are short-lived (60s) but a thorough revoke includes them
+        // and clears their pending expiry timers.
+        this.codes.clear();
         this.console.log(
             '[oauth] revokeAll: removed %d clients + %d refresh tokens + %d API tokens, rotated signing key',
             counts.clients,
@@ -781,9 +857,44 @@ export class OAuthService {
 
     // --- DCR (RFC 7591) ---------------------------------------------------
 
+    private checkDcrRateLimit(): { allowed: boolean; retryAfterSec: number } {
+        const now = Date.now();
+        const cutoff = now - DCR_RATE_LIMIT_WINDOW_MS;
+        while (this.dcrTimestamps.length > 0 && this.dcrTimestamps[0] <= cutoff) {
+            this.dcrTimestamps.shift();
+        }
+        if (this.dcrTimestamps.length >= DCR_RATE_LIMIT_MAX) {
+            const retryAfterSec = Math.max(
+                1,
+                Math.ceil((this.dcrTimestamps[0] + DCR_RATE_LIMIT_WINDOW_MS - now) / 1000),
+            );
+            return { allowed: false, retryAfterSec };
+        }
+        this.dcrTimestamps.push(now);
+        return { allowed: true, retryAfterSec: 0 };
+    }
+
     private async handleRegister(req: HttpRequest, res: HttpResponse) {
         if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
             sendJson(res, 405, { error: 'method_not_allowed' });
+            return;
+        }
+        const rate = this.checkDcrRateLimit();
+        if (!rate.allowed) {
+            this.console.error(
+                '[oauth] /register rate limited (max %d per %ds)',
+                DCR_RATE_LIMIT_MAX,
+                DCR_RATE_LIMIT_WINDOW_MS / 1000,
+            );
+            sendJson(
+                res,
+                429,
+                {
+                    error: 'too_many_requests',
+                    error_description: 'rate limit exceeded for dynamic client registration',
+                },
+                { 'Retry-After': String(rate.retryAfterSec) },
+            );
             return;
         }
         const body = parseBody(req.body);
@@ -859,7 +970,13 @@ export class OAuthService {
             token_endpoint_auth_method: 'none',
             scope: rawScope ?? SUPPORTED_SCOPES.join(' '),
         };
-        this.clients.set(client);
+        const evicted = this.clients.set(client);
+        if (evicted.length > 0) {
+            const droppedRts = this.refreshTokens.revokeForClients(new Set(evicted));
+            if (droppedRts > 0) {
+                this.console.log('[oauth] purged %d refresh token(s) for evicted DCR client(s)', droppedRts);
+            }
+        }
         this.console.log(
             '[oauth] DCR registered client_id=%s name=%s',
             client.client_id,

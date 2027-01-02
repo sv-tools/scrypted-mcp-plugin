@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import { z } from 'zod';
 import { redactSecrets } from '../redact';
@@ -18,6 +18,13 @@ const CLK_TCK = 100;
 // response.
 const MAX_COMMAND_CHARS = 300;
 
+// Cap concurrent /proc reads so a host with hundreds of processes doesn't spike open fds.
+const PROC_READ_CONCURRENCY = 32;
+
+const PID_DIR_RE = /^\d+$/;
+const VM_RSS_RE = /^VmRSS:\s+(\d+)\s+kB/m;
+const VM_HWM_RE = /^VmHWM:\s+(\d+)\s+kB/m;
+
 interface ProcSample {
     pid: number;
     ppid: number;
@@ -27,25 +34,42 @@ interface ProcSample {
     startTicks: number;
 }
 
-// One read of every /proc/<pid>/stat. Processes come and go during the scan, so a vanished pid
-// is skipped rather than failing the whole snapshot.
-function readProcTable(): Map<number, ProcSample> {
+async function runWithConcurrency<T>(
+    items: readonly T[],
+    concurrency: number,
+    fn: (item: T) => Promise<void>,
+): Promise<void> {
+    let nextIndex = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (nextIndex < items.length) {
+            const item = items[nextIndex++];
+            await fn(item);
+        }
+    });
+    await Promise.all(workers);
+}
+
+// One async read of every /proc/<pid>/stat with bounded concurrency so we never block the
+// Node event loop. Processes come and go during the scan, so a vanished pid is skipped rather
+// than failing the whole snapshot.
+async function readProcTable(): Promise<Map<number, ProcSample>> {
     const table = new Map<number, ProcSample>();
-    for (const entry of readdirSync('/proc')) {
-        if (!/^\d+$/.test(entry)) continue;
+    const entries = (await readdir('/proc')).filter(entry => PID_DIR_RE.test(entry));
+    await runWithConcurrency(entries, PROC_READ_CONCURRENCY, async entry => {
         try {
-            const raw = readFileSync(`/proc/${entry}/stat`, 'utf8');
+            const raw = await readFile(`/proc/${entry}/stat`, 'utf8');
             // comm is parenthesized and may itself contain spaces or ')', so split after the
             // last ')'. The remainder starts at field 3 (state).
             const close = raw.lastIndexOf(')');
-            if (close < 0) continue;
+            if (close < 0) return;
             const comm = raw.slice(raw.indexOf('(') + 1, close);
             const f = raw
                 .slice(close + 2)
                 .trim()
                 .split(/\s+/);
-            table.set(Number(entry), {
-                pid: Number(entry),
+            const pid = Number(entry);
+            table.set(pid, {
+                pid,
                 ppid: Number(f[1]),
                 comm,
                 ticks: Number(f[11]) + Number(f[12]), // utime + stime
@@ -53,27 +77,28 @@ function readProcTable(): Map<number, ProcSample> {
                 startTicks: Number(f[19]),
             });
         } catch {}
-    }
+    });
     return table;
 }
 
 // VmRSS / VmHWM from /proc/<pid>/status, in kB. Undefined for kernel threads and vanished pids.
-function readMemory(pid: number): { rssKb?: number; peakRssKb?: number } {
+async function readMemory(pid: number): Promise<{ rssKb?: number; peakRssKb?: number }> {
     try {
-        const status = readFileSync(`/proc/${pid}/status`, 'utf8');
-        const kb = (key: string) => {
-            const m = status.match(new RegExp(`^${key}:\\s+(\\d+)\\s+kB`, 'm'));
-            return m ? Number(m[1]) : undefined;
+        const status = await readFile(`/proc/${pid}/status`, 'utf8');
+        const rssMatch = VM_RSS_RE.exec(status);
+        const hwmMatch = VM_HWM_RE.exec(status);
+        return {
+            rssKb: rssMatch ? Number(rssMatch[1]) : undefined,
+            peakRssKb: hwmMatch ? Number(hwmMatch[1]) : undefined,
         };
-        return { rssKb: kb('VmRSS'), peakRssKb: kb('VmHWM') };
     } catch {
         return {};
     }
 }
 
-function readCommand(pid: number, fallback: string): string {
+async function readCommand(pid: number, fallback: string): Promise<string> {
     try {
-        const cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' ');
+        const cmd = (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0').filter(Boolean).join(' ');
         const redacted = redactSecrets(cmd || fallback);
         return redacted.length > MAX_COMMAND_CHARS ? `${redacted.slice(0, MAX_COMMAND_CHARS)}…` : redacted;
     } catch {
@@ -81,10 +106,10 @@ function readCommand(pid: number, fallback: string): string {
     }
 }
 
-function readFirst(...paths: string[]): string | undefined {
+async function readFirst(...paths: string[]): Promise<string | undefined> {
     for (const p of paths) {
         try {
-            return readFileSync(p, 'utf8').trim();
+            return (await readFile(p, 'utf8')).trim();
         } catch {}
     }
     return undefined;
@@ -95,16 +120,20 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 
 // Container-wide numbers so per-plugin figures have a denominator. cgroup v2 first, v1 second;
 // "max" (v2) or a near-2^63 value (v1) means no limit.
-function readContainer() {
+async function readContainer() {
     const bytes = (v: string | undefined) => {
         if (!v || v === 'max') return undefined;
         const n = Number(v);
         return Number.isFinite(n) && n < 2 ** 60 ? n : undefined;
     };
-    const used = bytes(readFirst('/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory/memory.usage_in_bytes'));
-    const limit = bytes(readFirst('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'));
+    const [usedRaw, limitRaw, cpuMax] = await Promise.all([
+        readFirst('/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory/memory.usage_in_bytes'),
+        readFirst('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'),
+        readFirst('/sys/fs/cgroup/cpu.max'),
+    ]);
+    const used = bytes(usedRaw);
+    const limit = bytes(limitRaw);
     let cpuLimit: number | undefined;
-    const cpuMax = readFirst('/sys/fs/cgroup/cpu.max');
     if (cpuMax) {
         const [quota, period] = cpuMax.split(/\s+/);
         if (quota !== 'max' && Number(period) > 0) cpuLimit = round1(Number(quota) / Number(period));
@@ -169,12 +198,16 @@ export async function getPluginStats(args: z.infer<typeof getPluginStatsInput>) 
         }),
     );
 
-    const before = readProcTable();
+    const before = await readProcTable();
     const t0 = process.hrtime.bigint();
     await new Promise(resolve => setTimeout(resolve, sampleMs));
-    const after = readProcTable();
+    const [after, uptimeRaw, container] = await Promise.all([
+        readProcTable(),
+        readFirst('/proc/uptime'),
+        readContainer(),
+    ]);
     const elapsedSec = Number(process.hrtime.bigint() - t0) / 1e9;
-    const uptimeSec = Number(readFirst('/proc/uptime')?.split(/\s+/)[0] ?? 0);
+    const uptimeSec = Number(uptimeRaw?.split(/\s+/)[0] ?? 0);
 
     const children = new Map<number, number[]>();
     for (const p of after.values()) {
@@ -184,39 +217,72 @@ export async function getPluginStats(args: z.infer<typeof getPluginStatsInput>) 
     }
     const pluginPids = new Set(pids.map(p => p.pid).filter((p): p is number => p !== undefined));
 
-    const describe = (pid: number) => {
-        const now = after.get(pid)!;
-        const prev = before.get(pid);
-        // A pid absent from the first snapshot (or recycled to a new process with a different
-        // startTicks) started inside the window; measure from zero.
-        const prevTicks = prev && prev.startTicks === now.startTicks ? prev.ticks : 0;
-        const cpu = Math.max(0, ((now.ticks - prevTicks) / CLK_TCK / elapsedSec) * 100);
-        const mem = readMemory(pid);
-        return {
-            pid,
-            cpuPercent: round1(cpu),
-            rssMB: mb(mem.rssKb),
-            peakRssMB: mb(mem.peakRssKb),
-            threads: now.threads,
-            uptimeSec: Math.max(0, Math.round(uptimeSec - now.startTicks / CLK_TCK)),
-        };
-    };
+    const pluginDescendants = new Map<number, number[]>();
+    const pidsToDescribe = new Set<number>();
+    const cmdlinePids = new Set<number>();
+    for (const { pid } of pids) {
+        if (pid === undefined || !after.has(pid)) continue;
+        pidsToDescribe.add(pid);
+        const desc: number[] = [];
+        const stack = [...(children.get(pid) ?? [])];
+        while (stack.length) {
+            const c = stack.pop()!;
+            // Never fold another plugin's host into this one's totals.
+            if (pluginPids.has(c)) continue;
+            desc.push(c);
+            pidsToDescribe.add(c);
+            cmdlinePids.add(c);
+            stack.push(...(children.get(c) ?? []));
+        }
+        pluginDescendants.set(pid, desc);
+    }
+    if (after.has(process.ppid)) pidsToDescribe.add(process.ppid);
+
+    interface ProcDescription {
+        pid: number;
+        cpuPercent: number;
+        rssMB: number | undefined;
+        peakRssMB: number | undefined;
+        threads: number;
+        uptimeSec: number;
+    }
+
+    const described = new Map<number, ProcDescription>();
+    const commands = new Map<number, string>();
+
+    await Promise.all([
+        runWithConcurrency([...pidsToDescribe], PROC_READ_CONCURRENCY, async pid => {
+            const now = after.get(pid)!;
+            const prev = before.get(pid);
+            // A pid absent from the first snapshot (or recycled to a new process with a different
+            // startTicks) started inside the window; measure from zero.
+            const prevTicks = prev && prev.startTicks === now.startTicks ? prev.ticks : 0;
+            const cpu = Math.max(0, ((now.ticks - prevTicks) / CLK_TCK / elapsedSec) * 100);
+            const mem = await readMemory(pid);
+            described.set(pid, {
+                pid,
+                cpuPercent: round1(cpu),
+                rssMB: mb(mem.rssKb),
+                peakRssMB: mb(mem.peakRssKb),
+                threads: now.threads,
+                uptimeSec: Math.max(0, Math.round(uptimeSec - now.startTicks / CLK_TCK)),
+            });
+        }),
+        runWithConcurrency([...cmdlinePids], PROC_READ_CONCURRENCY, async pid => {
+            commands.set(pid, await readCommand(pid, after.get(pid)!.comm));
+        }),
+    ]);
 
     const results = pids.map(({ pluginId, pid }) => {
         // A pid that isn't in our /proc either isn't running or lives on a cluster worker.
         if (pid === undefined || !after.has(pid)) {
             return { pluginId, running: false as const, pid };
         }
-        const self = describe(pid);
-        const descendants: Array<ReturnType<typeof describe> & { command: string }> = [];
-        const stack = [...(children.get(pid) ?? [])];
-        while (stack.length) {
-            const c = stack.pop()!;
-            // Never fold another plugin's host into this one's totals.
-            if (pluginPids.has(c)) continue;
-            descendants.push({ ...describe(c), command: readCommand(c, after.get(c)!.comm) });
-            stack.push(...(children.get(c) ?? []));
-        }
+        const self = described.get(pid)!;
+        const descendants = (pluginDescendants.get(pid) ?? []).map(c => ({
+            ...described.get(c)!,
+            command: commands.get(c)!,
+        }));
         descendants.sort((a, b) => (b.rssMB ?? 0) - (a.rssMB ?? 0));
         return {
             pluginId,
@@ -233,12 +299,12 @@ export async function getPluginStats(args: z.infer<typeof getPluginStatsInput>) 
 
     // Our own parent is the Scrypted server process that forks every plugin. Report it on its
     // own (no descendants) so its share isn't double-counted with the plugins.
-    const server = after.has(process.ppid) ? describe(process.ppid) : undefined;
+    const server = described.get(process.ppid);
 
     return {
         sampleMs,
         note: 'cpuPercent is per core (100 = one full core). RSS sums over-count memory shared between processes.',
-        container: readContainer(),
+        container,
         server,
         plugins: results,
     };

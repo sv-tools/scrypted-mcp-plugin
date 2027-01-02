@@ -46,13 +46,19 @@ function isImageMimeType(mimeType: string): boolean {
     return normalized.startsWith('image/') || normalized === ScryptedMimeTypes.Image;
 }
 
+function toBuffer(raw: unknown): Buffer {
+    if (Buffer.isBuffer(raw)) return raw;
+    if (ArrayBuffer.isView(raw)) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    return Buffer.from(raw as ArrayBufferLike);
+}
+
 async function mediaObjectToImageBuffer(mo: MediaObject): Promise<{ buf: Buffer; mimeType: string }> {
     const normalized = typeof mo.mimeType === 'string' ? normalizeMimeType(mo.mimeType) : '';
     const targetMime = DIRECT_IMAGE_MIMES.has(normalized) ? normalized : 'image/jpeg';
     const raw = await mediaManager.convertMediaObjectToBuffer(mo, targetMime);
     if (!raw) throw new Error('media conversion returned an empty image');
-    // RPC peer may return a Uint8Array rather than a real Node Buffer.
-    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as unknown as ArrayBufferLike);
+    // RPC peer may return a Uint8Array rather than a real Node Buffer. Wrap views zero-copy.
+    const buf = toBuffer(raw);
     if (buf.length === 0) throw new Error('media conversion returned an empty image');
     if (buf.length > MAX_IMAGE_BYTES) {
         throw new Error(
@@ -227,8 +233,11 @@ export async function callDeviceMethod(args: z.infer<typeof callDeviceMethodInpu
     }
 
     // RPC results may be remote proxies; stringify defensively so we always return JSON-able data.
+    if (typeof result === 'function' || typeof result === 'symbol') {
+        return textContent({ result: String(result) });
+    }
     try {
-        return textContent({ result: JSON.parse(JSON.stringify(result ?? null)) });
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ result: result ?? null }, null, 2) }] };
     } catch {
         return textContent({ result: String(result) });
     }

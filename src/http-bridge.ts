@@ -6,9 +6,18 @@ import type { HttpRequest, HttpResponse } from '@scrypted/sdk';
 // as `new URL(...)` can parse the result.
 const SYNTHETIC_ORIGIN = 'http://scrypted-mcp.local';
 
-// `signal` lets the caller end a long-lived exchange from our side: the SDK tears a
-// subscriptions/listen stream down when its request's signal aborts.
-export function toWebRequest(req: HttpRequest, signal?: AbortSignal): Request {
+export interface ToWebRequestOptions {
+    // Lets the caller end a long-lived exchange from our side: the SDK tears a
+    // subscriptions/listen stream down when its request's signal aborts.
+    signal?: AbortSignal;
+    // Skip attaching req.body to the Web Request when the caller has already parsed it
+    // (and passes `parsedBody` to the MCP transport), avoiding an extra body copy inside
+    // Undici's Request stream.
+    omitBody?: boolean;
+}
+
+export function toWebRequest(req: HttpRequest, opts?: AbortSignal | ToWebRequestOptions): Request {
+    const { signal, omitBody } = opts instanceof AbortSignal ? { signal: opts, omitBody: false } : (opts ?? {});
     const method = (req.method ?? 'GET').toUpperCase();
     const url = new URL(req.url ?? '/', SYNTHETIC_ORIGIN).toString();
 
@@ -20,7 +29,7 @@ export function toWebRequest(req: HttpRequest, signal?: AbortSignal): Request {
     // GET/HEAD bodies are forbidden by the Web Fetch spec. Scrypted's bodyParser.text()
     // middleware leaves `body` empty for those methods anyway, so this is just defensive.
     const init: RequestInit = { method, headers, signal };
-    if (method !== 'GET' && method !== 'HEAD' && req.body !== undefined) init.body = req.body;
+    if (!omitBody && method !== 'GET' && method !== 'HEAD' && req.body !== undefined) init.body = req.body;
     return new Request(url, init);
 }
 
@@ -28,50 +37,91 @@ export function toWebRequest(req: HttpRequest, signal?: AbortSignal): Request {
 // sendStream(...). The MCP transport's SSE response keeps the stream open until the
 // per-request work finishes; on each yield Scrypted forwards the chunk to the client.
 //
-// When the client disconnects, Scrypted stops iterating and calls return() on this
-// generator (via RPC). We must cancel the reader in that case, not just release the lock:
-// cancel() is what fires the transport's ReadableStream `cancel` callback, which drops the
-// stream from its mapping and clears its keep-alive timer. Without it the abandoned stream
-// lingers with its keep-alive timer running until the per-request server is closed.
-//
-// `opts.signal` ends the stream from our side: on abort we cancel the reader, which runs the
-// source's cancel callback (the SDK's teardown) and ends the generator, so Scrypted closes the
-// response. The Request's own signal isn't enough: Node's Request follows the caller's signal
-// through a derived one, and that link didn't fire for an open listen stream in testing.
-async function* readableStreamToBufferGenerator(
+// Implemented as a manual AsyncGenerator rather than `async function*` for two reasons:
+//   1. Eager setup: the reader is acquired and `opts.signal` is hooked at creation time
+//      (including already-aborted signals), so teardown runs even if Scrypted never calls
+//      next() or aborts before the first pull.
+//   2. Immediate wake on return()/throw()/abort: in an `async function*`, return() queues
+//      behind an in-flight `await reader.read()`, stalling teardown until the next chunk or
+//      keep-alive ping (up to 15 s). Calling cleanup() directly invokes reader.cancel(),
+//      which resolves the suspended read immediately and fires the source's cancel callback.
+function readableStreamToBufferGenerator(
     stream: ReadableStream<Uint8Array>,
     opts: StreamResponseOptions = {},
 ): AsyncGenerator<Buffer, void> {
     const reader = stream.getReader();
-    let finished = false;
-    const onAbort = () => {
-        reader.cancel().catch(() => {});
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-    if (opts.signal?.aborted) onAbort();
-    try {
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) {
-                finished = true;
-                return;
-            }
-            if (value && value.byteLength > 0) yield Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-        }
-    } finally {
-        if (!finished) {
-            // Fire-and-forget: cancel() resolves once the source's cancel callback runs,
-            // and we don't want a slow/throwing callback to block generator teardown.
+    let cleanedUp = false;
+
+    const cleanup = (cancel: boolean) => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        opts.signal?.removeEventListener('abort', onAbort);
+        if (cancel) {
+            // Fire-and-forget: cancel() resolves any pending reader.read() immediately and
+            // runs the source's cancel callback without blocking generator teardown.
             reader.cancel().catch(() => {});
         }
         try {
             reader.releaseLock();
         } catch {
-            // Best-effort: a cancelled stream may already be locked-released.
+            // Best-effort: a cancelled stream may already be lock-released.
         }
-        opts.signal?.removeEventListener('abort', onAbort);
         opts.onDone?.();
+    };
+
+    const onAbort = () => {
+        cleanup(true);
+    };
+
+    if (opts.signal) {
+        if (opts.signal.aborted) {
+            onAbort();
+        } else {
+            opts.signal.addEventListener('abort', onAbort, { once: true });
+        }
     }
+
+    const generator: AsyncGenerator<Buffer, void> = {
+        async next(): Promise<IteratorResult<Buffer, void>> {
+            while (!cleanedUp) {
+                let result: ReadableStreamReadResult<Uint8Array>;
+                try {
+                    result = await reader.read();
+                } catch (e) {
+                    const wasCleanedUp = cleanedUp;
+                    cleanup(true);
+                    if (wasCleanedUp) return { value: undefined, done: true };
+                    throw e;
+                }
+                if (result.done) {
+                    cleanup(false);
+                    return { value: undefined, done: true };
+                }
+                if (cleanedUp) return { value: undefined, done: true };
+                const { value } = result;
+                if (value && value.byteLength > 0) {
+                    return { value: Buffer.from(value.buffer, value.byteOffset, value.byteLength), done: false };
+                }
+            }
+            return { value: undefined, done: true };
+        },
+        async return(): Promise<IteratorResult<Buffer, void>> {
+            cleanup(true);
+            return { value: undefined, done: true };
+        },
+        async throw(err?: unknown): Promise<IteratorResult<Buffer, void>> {
+            cleanup(true);
+            throw err;
+        },
+        [Symbol.asyncIterator]() {
+            return generator;
+        },
+        async [Symbol.asyncDispose](): Promise<void> {
+            cleanup(true);
+        },
+    };
+
+    return generator;
 }
 
 function headersToPlain(headers: Headers): Record<string, string> {
