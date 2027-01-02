@@ -26,8 +26,10 @@ import {
     DeviceEventSource,
     EVENT_LOG_SIZE,
     MAX_LISTEN_STREAMS,
+    MAX_URIS_PER_STREAM,
     deviceEventsUri,
     deviceStateUri,
+    parseDeviceResourceUri,
 } from './events';
 import { fromWebResponse, sendJson, sendText, toWebRequest } from './http-bridge';
 import {
@@ -48,6 +50,7 @@ import {
     removeAlertInput,
 } from './tools/alerts';
 import {
+    MAX_MAX_RESTORE_MB,
     createBackup,
     createBackupInput,
     makeRestoreBackupHandler,
@@ -173,7 +176,7 @@ function createMcpServer(
     opts: { subscribe: boolean; events: DeviceEventSource },
 ): McpServer {
     const server = new McpServer(
-        { name: 'scrypted-mcp', version: '1.6.2' },
+        { name: 'scrypted-mcp', version: '1.6.3' },
         {
             instructions: [
                 'This MCP server runs inside a Scrypted plugin and controls the same Scrypted server (https://scrypted.app).',
@@ -970,9 +973,8 @@ const STORAGE_KEY_REQUEST_STATE_KEY = 'mcp.request_state_key';
 // How long a restore_backup confirmation prompt stays answerable.
 const RESTORE_CONFIRM_TTL_SEC = 300;
 const DEFAULT_DCR_MAX_CLIENTS = 100;
-const DEFAULT_MAX_RESTORE_MB = 500;
+const DEFAULT_MAX_RESTORE_MB = MAX_MAX_RESTORE_MB;
 const MIN_MAX_RESTORE_MB = 1;
-const MAX_MAX_RESTORE_MB = 10240; // 10GB ceiling
 // A freshly created API token's plaintext is shown exactly once: the first getSettings()
 // after creation returns it and drops it from memory. If the operator misses it, they create
 // another token (cheap) and revoke the unused one. The TTL only bounds how long the plaintext
@@ -1286,6 +1288,7 @@ class ScryptedMcpPlugin extends ScryptedDeviceBase implements HttpRequestHandler
         } else if (key === 'revoke_all') {
             const counts = await this.oauth.revokeAll();
             this.events.close();
+            await this.mcp?.close().catch(() => {});
             this.storage.removeItem(STORAGE_KEY_REQUEST_STATE_KEY);
             this.buildMcpHandler();
             this.newApiToken = undefined;
@@ -1430,9 +1433,9 @@ class ScryptedMcpPlugin extends ScryptedDeviceBase implements HttpRequestHandler
             return;
         }
 
-        const webReq = toWebRequest(req);
-        // Scrypted parses the body as text — give it back as a parsed JSON object so the
-        // transport doesn't double-parse via req.json(). Empty body is fine for GET/DELETE.
+        // Scrypted parses the body as text — parse it into a JS object BEFORE building the
+        // Web Request so we can omit init.body (avoiding Undici duplicating huge POST bodies
+        // like restore_backup into an unused Request stream). Empty body is fine for GET/DELETE.
         let parsedBody: unknown = undefined;
         if (req.body && (req.method ?? 'GET').toUpperCase() === 'POST') {
             try {
@@ -1443,15 +1446,18 @@ class ScryptedMcpPlugin extends ScryptedDeviceBase implements HttpRequestHandler
             }
         }
 
-        if (await isLegacyRequest(webReq, parsedBody)) {
-            await this.serveLegacy(req, webReq, parsedBody, authInfo, res);
-            return;
-        }
-        // 2026-07-28: each request carries its protocol version and capabilities, and gets a
-        // fresh McpServer. Responses are plain JSON unless a tool emits a message first.
         const listen = this.openListen(parsedBody, authInfo);
+        const webReq = toWebRequest(req, { signal: listen?.signal, omitBody: parsedBody !== undefined });
+
         try {
-            const webRes = await this.mcp.fetch(listen ? toWebRequest(req, listen.signal) : webReq, {
+            if (await isLegacyRequest(webReq, parsedBody)) {
+                listen?.done();
+                await this.serveLegacy(req, webReq, parsedBody, authInfo, res);
+                return;
+            }
+            // 2026-07-28: each request carries its protocol version and capabilities, and gets a
+            // fresh McpServer. Responses are plain JSON unless a tool emits a message first.
+            const webRes = await this.mcp.fetch(webReq, {
                 parsedBody,
                 authInfo,
             });
@@ -1470,7 +1476,17 @@ class ScryptedMcpPlugin extends ScryptedDeviceBase implements HttpRequestHandler
         const msg = parsedBody as { method?: unknown; params?: any } | undefined;
         if (msg?.method !== 'subscriptions/listen' || !this.getEventsEnabled()) return undefined;
         const requested = msg.params?.notifications?.resourceSubscriptions;
-        const uris = Array.isArray(requested) ? requested.filter((u): u is string => typeof u === 'string') : [];
+        const uris: string[] = [];
+        if (Array.isArray(requested)) {
+            const seen = new Set<string>();
+            for (const u of requested) {
+                if (uris.length >= MAX_URIS_PER_STREAM) break;
+                if (typeof u === 'string' && !seen.has(u) && parseDeviceResourceUri(u)) {
+                    seen.add(u);
+                    uris.push(u);
+                }
+            }
+        }
         return this.events.open(authInfo.clientId, uris, authInfo.expiresAt);
     }
 

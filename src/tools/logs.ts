@@ -43,13 +43,19 @@ export const getLogsInput = z.object({
 export async function getLogs(args: z.infer<typeof getLogsInput>) {
     const logger = await getComponent<LoggerComponent>('logger');
     const all = await logger.getLogs();
-    let filtered = all;
-    if (args.component) {
-        const needle = args.component.toLowerCase();
-        filtered = filtered.filter(e => e.title?.toLowerCase().includes(needle));
-    }
-    if (args.sinceMs !== undefined) filtered = filtered.filter(e => e.timestamp >= args.sinceMs!);
-    if (args.level) filtered = filtered.filter(e => e.level === args.level);
+    const sinceMs = args.sinceMs;
+    const level = args.level;
+    const needle = args.component?.toLowerCase();
+    const hasFilter = sinceMs !== undefined || level !== undefined || !!needle;
+    // Single-pass filter evaluating cheap numeric/exact checks before substring matching.
+    const filtered = hasFilter
+        ? all.filter(e => {
+              if (sinceMs !== undefined && e.timestamp < sinceMs) return false;
+              if (level !== undefined && e.level !== level) return false;
+              if (needle && !e.title?.toLowerCase().includes(needle)) return false;
+              return true;
+          })
+        : [...all];
     // Newest-first so the LLM sees recent context up top within its budget.
     filtered.sort((a, b) => b.timestamp - a.timestamp);
     const limit = args.limit ?? 200;

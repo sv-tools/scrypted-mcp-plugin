@@ -260,12 +260,22 @@ const PORT_READ_IDLE_MS = 250;
 const PORT_READ_MAX_MS = 5000;
 const PORT_READ_MAX_BYTES = 8 * 1024 * 1024;
 
-// The console read port sends the device's buffered output as soon as it receives the
-// device's nativeId, then keeps streaming new lines. Collect until the output goes quiet.
-function readConsoleViaPort(port: number, host: string, nativeId: string | undefined): Promise<string> {
+// The console read port sends the device's buffered output oldest-first as soon as it receives
+// the device's nativeId, then keeps streaming new lines. Maintain a rolling tail buffer sized
+// to a safe multiple of `maxChars` so large backlogs keep the newest output (rather than
+// capping at the oldest bytes) and stop once output goes quiet or PORT_READ_MAX_MS elapses.
+function readConsoleViaPort(
+    port: number,
+    host: string,
+    nativeId: string | undefined,
+    maxChars: number,
+): Promise<{ text: string; dropped: boolean }> {
+    const tailMaxBytes = Math.min(PORT_READ_MAX_BYTES, Math.max(64 * 1024, maxChars * 4));
     return new Promise((resolve, reject) => {
-        const chunks: Buffer[] = [];
+        let chunks: Buffer[] = [];
+        let head = 0;
         let bytes = 0;
+        let dropped = false;
         let settled = false;
         let idle: NodeJS.Timeout | undefined;
         const socket = net.connect({ port, host });
@@ -275,7 +285,18 @@ function readConsoleViaPort(port: number, host: string, nativeId: string | undef
             clearTimeout(idle);
             clearTimeout(cap);
             socket.destroy();
-            resolve(Buffer.concat(chunks).toString());
+            let buf = Buffer.concat(head > 0 ? chunks.slice(head) : chunks);
+            if (buf.length > tailMaxBytes) {
+                buf = buf.subarray(buf.length - tailMaxBytes);
+                dropped = true;
+            }
+            if (dropped) {
+                // Skip any partial leading UTF-8 continuation bytes after slicing the front.
+                let start = 0;
+                while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+                if (start > 0) buf = buf.subarray(start);
+            }
+            resolve({ text: buf.toString('utf8'), dropped });
         };
         const cap = setTimeout(finish, PORT_READ_MAX_MS);
         socket.on('connect', () => {
@@ -284,11 +305,27 @@ function readConsoleViaPort(port: number, host: string, nativeId: string | undef
             idle = setTimeout(finish, PORT_READ_IDLE_MS * 4);
         });
         socket.on('data', (data: Buffer) => {
-            chunks.push(data);
-            bytes += data.length;
+            if (data.length >= tailMaxBytes) {
+                chunks = [data.subarray(data.length - tailMaxBytes)];
+                head = 0;
+                bytes = chunks[0].length;
+                dropped = true;
+            } else {
+                chunks.push(data);
+                bytes += data.length;
+                while (head < chunks.length && bytes - chunks[head].length >= tailMaxBytes) {
+                    bytes -= chunks[head].length;
+                    chunks[head] = Buffer.alloc(0);
+                    head++;
+                    dropped = true;
+                }
+                if (head > 64 && head * 2 >= chunks.length) {
+                    chunks = chunks.slice(head);
+                    head = 0;
+                }
+            }
             clearTimeout(idle);
-            if (bytes >= PORT_READ_MAX_BYTES) finish();
-            else idle = setTimeout(finish, PORT_READ_IDLE_MS);
+            idle = setTimeout(finish, PORT_READ_IDLE_MS);
         });
         socket.on('end', finish);
         socket.on('close', finish);
@@ -304,7 +341,9 @@ function readConsoleViaPort(port: number, host: string, nativeId: string | undef
 
 export async function readConsole(args: z.infer<typeof readConsoleInput>) {
     const plugins = await getComponent<PluginComponent>('plugins');
+    const max = args.maxChars ?? 50_000;
     let text: string | undefined;
+    let dropped = false;
     try {
         text = await plugins.readConsole?.(args.id);
     } catch {}
@@ -312,15 +351,32 @@ export async function readConsole(args: z.infer<typeof readConsoleInput>) {
         const dev = systemManager.getDeviceById(args.id) as { pluginId?: string; nativeId?: string } | undefined;
         if (!dev?.pluginId) throw new Error(`device ${args.id} not found`);
         const [port, host] = await plugins.getRemoteServicePort(dev.pluginId, 'console');
-        text = await readConsoleViaPort(port, host || '127.0.0.1', dev.nativeId);
+        const res = await readConsoleViaPort(port, host || '127.0.0.1', dev.nativeId, max);
+        text = res.text;
+        dropped = res.dropped;
     }
-    const max = args.maxChars ?? 50_000;
-    text = text.replace(ANSI_ESCAPE, '');
-    const truncated = text.length > max;
-    if (!truncated) return { id: args.id, truncated, console: redactSecrets(text) };
+    // Bound ANSI stripping to a tail window when `text` is much larger than `max` so we don't
+    // regex-scan megabytes of discarded console history. Fall back to the full string only if
+    // ANSI escapes were dense enough that the window yielded <= `max` clean chars.
+    const ansiWindow = Math.max(max * 4, max + 64 * 1024);
+    let stripped: string;
+    let windowed = false;
+    if (text.length > ansiWindow) {
+        const candidate = text.slice(text.length - ansiWindow).replace(ANSI_ESCAPE, '');
+        if (candidate.length > max) {
+            stripped = candidate;
+            windowed = true;
+        } else {
+            stripped = text.replace(ANSI_ESCAPE, '');
+        }
+    } else {
+        stripped = text.replace(ANSI_ESCAPE, '');
+    }
+    const truncated = dropped || windowed || stripped.length > max;
+    if (stripped.length <= max) return { id: args.id, truncated, console: redactSecrets(stripped) };
     // Redact from the start of the line the cut falls in, then take the tail. Cutting first could
     // separate a secret from the keyword that identifies it; redaction is linear, so even one
     // very long line is cheap.
-    const lineStart = text.lastIndexOf('\n', text.length - max) + 1;
-    return { id: args.id, truncated, console: redactSecrets(text.slice(lineStart)).slice(-max) };
+    const lineStart = stripped.lastIndexOf('\n', stripped.length - max) + 1;
+    return { id: args.id, truncated, console: redactSecrets(stripped.slice(lineStart)).slice(-max) };
 }

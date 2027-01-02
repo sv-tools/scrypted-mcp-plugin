@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -18,14 +19,24 @@ interface BackupComponent {
 // here (rather than in a description string) so the description and the check can't drift.
 const RESTORE_TRIPWIRE = 'RESTORE FROM BACKUP';
 
+// Maximum raw backup size that can be base64-encoded inside a single V8 string without
+// hitting RangeError. Base64 inflates by 4/3, and the resulting blob also sits inside a
+// JSON-RPC envelope, so leave 1 MiB of headroom under V8's MAX_STRING_LENGTH (~512 MiB).
+export const MAX_INLINE_BACKUP_BYTES = Math.floor((bufferConstants.MAX_STRING_LENGTH - 1024 * 1024) / 4) * 3;
+export const MAX_MAX_RESTORE_MB = Math.floor(MAX_INLINE_BACKUP_BYTES / (1024 * 1024));
+
 // Default ceiling on accepted restore payload size. A typical Scrypted backup is a few MB
-// to ~100MB; 500MB decoded is generous headroom for large camera/recording databases. The
-// limit is configurable via the plugin's Settings tab (max_restore_mb); this constant is
-// the default and lower bound used when the setting is missing or invalid. Without any
-// cap, a buggy or malicious client could send a multi-GB base64 string and OOM the plugin
-// before we even get to the elicitation prompt.
-export const DEFAULT_MAX_RESTORE_BYTES = 500 * 1024 * 1024;
+// to ~100MB; capped at MAX_INLINE_BACKUP_BYTES (~383 MiB) because the base64 payload travels
+// inside a single V8 string. The limit is configurable via the plugin's Settings tab
+// (max_restore_mb); this constant is the default when the setting is missing or invalid.
+// Without any cap, a buggy or malicious client could send an oversized base64 string and OOM
+// the plugin before we even get to the elicitation prompt.
+export const DEFAULT_MAX_RESTORE_BYTES = MAX_MAX_RESTORE_MB * 1024 * 1024;
 export const MIN_MAX_RESTORE_BYTES = 1024 * 1024; // 1MB floor — anything smaller is degenerate
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+const CANONICAL_PAD2_LAST = /[AQgw]/;
+const CANONICAL_PAD1_LAST = /[AEIMQUYcgkosw048]/;
 
 function timestampSlug() {
     return new Date().toISOString().replace(/[:.]/g, '-');
@@ -45,36 +56,56 @@ function strictBase64Decode(input: string, maxBytes: number): Buffer {
             `backupBase64 length ${input.length} exceeds maximum of ${maxBase64Len} (decoded cap ${maxBytes} bytes)`,
         );
     }
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(input)) {
+    if (!BASE64_PATTERN.test(input)) {
         throw new Error('backupBase64 contains characters that are not standard base64 (RFC 4648)');
     }
     if (input.length === 0 || input.length % 4 !== 0) {
         throw new Error('backupBase64 length must be a positive multiple of 4 (with padding)');
     }
+    // O(1) canonical trailing-pad-bits check (RFC 4648 §3.5). With the charset and multiple-of-4
+    // checks above, every 4-char quantum is bijective except unused pad bits in the final
+    // quantum: `==` leaves 4 pad bits (last data char must be in [AQgw]) and `=` leaves 2 pad
+    // bits (last data char must be in [AEIMQUYcgkosw048]). Avoids re-encoding the full buffer
+    // to a duplicate base64 string just to verify round-trip fidelity.
+    const pad = input.endsWith('==') ? 2 : input.endsWith('=') ? 1 : 0;
+    if (pad === 2 && !CANONICAL_PAD2_LAST.test(input[input.length - 3])) {
+        throw new Error('backupBase64 has non-zero trailing padding bits; the input is malformed');
+    }
+    if (pad === 1 && !CANONICAL_PAD1_LAST.test(input[input.length - 2])) {
+        throw new Error('backupBase64 has non-zero trailing padding bits; the input is malformed');
+    }
+    const decodedBytes = (input.length / 4) * 3 - pad;
+    if (decodedBytes > maxBytes) {
+        throw new Error(`decoded backup is ${decodedBytes} bytes; maximum is ${maxBytes}`);
+    }
     const buf = Buffer.from(input, 'base64');
-    // Belt-and-braces post-decode check. The base64 length cap above already gates the
-    // decoded size to within ~3 bytes, but the explicit byte-level guard keeps the
-    // invariant honest.
+    // Belt-and-braces post-decode check.
     if (buf.length > maxBytes) {
         throw new Error(`decoded backup is ${buf.length} bytes; maximum is ${maxBytes}`);
-    }
-    // Round-trip: re-encode and compare. Catches edge cases like trailing junk past padding
-    // that the regex above lets through (e.g. "AAAA====" passes the char check but won't
-    // round-trip).
-    if (buf.toString('base64') !== input) {
-        throw new Error('backupBase64 did not round-trip cleanly; the input is malformed');
     }
     return buf;
 }
 
 export const createBackupInput = z.object({});
 
+function toBuffer(raw: unknown): Buffer {
+    if (Buffer.isBuffer(raw)) return raw;
+    if (ArrayBuffer.isView(raw)) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    return Buffer.from(raw as ArrayBufferLike);
+}
+
 export async function createBackup() {
     const backup = await getComponent<BackupComponent>('backup');
     const buf = await backup.createBackup();
-    // RPC peer hands us back a Buffer or Uint8Array masquerading as one. Coerce so the
-    // downstream Buffer.toString('base64') sees a real Buffer.
-    const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf as unknown as ArrayBufferLike);
+    // RPC peer hands us back a Buffer or Uint8Array masquerading as one. Wrap views zero-copy
+    // so downstream Buffer.toString('base64') sees a real Buffer without doubling memory.
+    const data = toBuffer(buf);
+
+    if (data.length > MAX_INLINE_BACKUP_BYTES) {
+        throw new Error(
+            `backup is ${data.length} bytes (~${Math.round(data.length / (1024 * 1024))} MiB), exceeding the inline base64 limit of ${MAX_INLINE_BACKUP_BYTES} bytes (~${MAX_MAX_RESTORE_MB} MiB); download the backup directly from the Scrypted UI instead`,
+        );
+    }
 
     const sha256 = createHash('sha256').update(data).digest('hex');
     const summary = { bytes: data.length, sha256 };
@@ -144,7 +175,10 @@ export function makeRestoreBackupHandler(state: RequestStateCodec<RestoreState>,
             // Decode in memory; never staged to disk. The bytes came from the client to begin
             // with, so a re-upload on retry is cheap, and skipping tmp avoids accumulating
             // multi-MB ZIPs across failed or cancelled restore attempts.
-            const maxBytes = Math.max(MIN_MAX_RESTORE_BYTES, Math.floor(getMaxBytes()) || DEFAULT_MAX_RESTORE_BYTES);
+            const maxBytes = Math.min(
+                MAX_INLINE_BACKUP_BYTES,
+                Math.max(MIN_MAX_RESTORE_BYTES, Math.floor(getMaxBytes()) || DEFAULT_MAX_RESTORE_BYTES),
+            );
             const data = strictBase64Decode(args.backupBase64, maxBytes);
             if (data.length === 0) throw new Error('backupBase64 decoded to zero bytes');
             const sha256 = createHash('sha256').update(data).digest('hex');
